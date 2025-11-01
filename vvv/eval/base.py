@@ -72,6 +72,15 @@ class BaseVLMEVBEvaluator(abc.ABC):
 	def process_result(self, result: AlgorithmRunResult) -> Any:
 		"""Convert the raw run result into benchmark-specific outputs."""
 
+	@abc.abstractmethod
+	def get_ground_truth_bbox(self, instance: BenchmarkInstance) -> Optional[Dict[str, float]]:
+		"""Return the ground-truth bounding box for ``instance``.
+
+		The bounding box must be expressed as a mapping with ``left``, ``top``,
+		``right``, and ``bottom`` coordinates in the same pixel space as the
+		observation. Return ``None`` if no ground truth is available.
+		"""
+
 	# --- Public API -------------------------------------------------------
 
 	def evaluate(self) -> List[Any]:
@@ -115,7 +124,26 @@ class BaseVLMEVBEvaluator(abc.ABC):
 		posterior_samples = self._draw_posterior_samples(algorithm, instance)
 		estimation = self._estimate_solution(algorithm, posterior_samples)
 		history = list(algorithm.history)
+		mode_region = algorithm.get_mode_region()
+		mode_center = None
+		if mode_region:
+			mode_center = mode_region.get("center")
+		bbox = self.get_ground_truth_bbox(instance)
+		center_within_bbox: Optional[bool] = None
+		if bbox and mode_center:
+			cx = mode_center.get("x")
+			cy = mode_center.get("y")
+			if cx is not None and cy is not None:
+				center_within_bbox = self._point_in_bbox(cx, cy, bbox)
 		extra = self._collect_extra(instance, algorithm, posterior_samples)
+		extra.update(
+			{
+				"mode_region": mode_region,
+				"mode_region_center": mode_center,
+				"ground_truth_bbox": bbox,
+				"mode_center_within_bbox": center_within_bbox,
+			}
+		)
 		return AlgorithmRunResult(
 			instance=instance,
 			posterior_samples=posterior_samples,
@@ -179,6 +207,14 @@ class BaseVLMEVBEvaluator(abc.ABC):
 			"n_rounds": self._resolve_rounds(instance),
 			"estimation_mode": getattr(algorithm, "estimation_mode", None),
 		}
+
+	@staticmethod
+	def _point_in_bbox(x: float, y: float, bbox: Dict[str, float]) -> bool:
+		left = float(bbox["left"])
+		right = float(bbox["right"])
+		top = float(bbox["top"])
+		bottom = float(bbox["bottom"])
+		return left <= x <= right and top <= y <= bottom
 
 	# --- Utilities --------------------------------------------------------
 

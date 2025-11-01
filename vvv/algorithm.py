@@ -3,6 +3,8 @@ import logging
 import shutil
 from pathlib import Path
 from typing import Any, Dict, Optional
+import matplotlib.pyplot as plt
+import pickle
 
 import numpy as np
 import vvv.random
@@ -77,9 +79,7 @@ def highlight(cut, side, highlighted_path):
     highlighted_path = Path(highlighted_path)
     base_path = _highlight_base_path(highlighted_path)
     density_path = _highlight_density_path(highlighted_path)
-    logger.debug(
-        "Updating highlight overlay at %s for side %s", highlighted_path, side
-    )
+    logger.debug("Updating highlight overlay at %s for side %s", highlighted_path, side)
     with Image.open(base_path if base_path.exists() else highlighted_path) as base:
         base = base.convert("RGBA")
         base_array = np.array(base)
@@ -131,9 +131,7 @@ def highlight(cut, side, highlighted_path):
     scaled = np.clip(np.power(scaled, 0.5), 0.0, 1.0)
     scaled_flat = scaled.reshape(-1)
     for channel in range(3):
-        channel_values = np.interp(
-            scaled_flat, stops, colors[:, channel]
-        ).reshape(h, w)
+        channel_values = np.interp(scaled_flat, stops, colors[:, channel]).reshape(h, w)
         heat_overlay[..., channel] = channel_values.astype(np.uint8)
     heat_overlay[..., 3] = (scaled * 200).astype(np.uint8)
     combined = Image.alpha_composite(
@@ -141,9 +139,7 @@ def highlight(cut, side, highlighted_path):
     )
     combined.save(highlighted_path)
     np.save(density_path, density)
-    logger.debug(
-        "Highlight image saved to %s (mass=%s)", highlighted_path, total
-    )
+    logger.debug("Highlight image saved to %s (mass=%s)", highlighted_path, total)
 
 
 class Query(BaseModel): ...
@@ -159,12 +155,13 @@ class Algorithm:
         observation,
         *,
         estimation_mode: str = "max",
-        discount: float = 0.0,
+        discount: float = 0.2,
         n_posterior_samples: int = 1_000,
         burnin: int = 10_000,
         lag: int = 10,
         output_dir=None,
         highlight_interval: Optional[int] = None,
+        crop_interval: Optional[int] = 10,
     ):
         self.observation = observation
         self.height, self.width, *_ = observation.shape
@@ -176,10 +173,42 @@ class Algorithm:
             self.output_dir.mkdir(parents=True, exist_ok=True)
         if highlight_interval is not None and highlight_interval <= 0:
             raise ValueError("highlight_interval must be positive when provided")
+        if crop_interval is not None and crop_interval <= 0:
+            raise ValueError("crop_interval must be positive when provided")
         self.highlight_interval = highlight_interval
+        self.crop_interval = crop_interval
         self.highlight_path = self.output_dir / "highlighted.png"
         self.positive_path = self.output_dir / "+1.png"
         self.negative_path = self.output_dir / "-1.png"
+        self.crop_dir = self.output_dir / "crops"
+        if self.crop_interval:
+            self.crop_dir.mkdir(parents=True, exist_ok=True)
+        self.burnin = burnin
+        self.lag = lag
+        # self.prior = vvv.random.MultivariateUniform(
+        #     min=[0, 0],
+        #     max=[self.width, self.height],
+        # )
+        # self._p = self.prior.prob
+        # self.posterior_sampler = vvv.random.MetropolisHastings(
+        #     unnormalized_target_pdf=self.unnormalized_posterior,
+        #     proposal=vvv.random.MultivariateUniformProposal(
+        #         min=[0, 0],
+        #         max=[self.width, self.height],
+        #     ),
+        #     burnin=burnin,
+        #     lag=lag,
+        # )
+        # self.history = []\
+        self.init_posterior()
+        logger.debug(
+            "Initialized %s with observation size (%s, %s)",
+            self.__class__.__name__,
+            self.width,
+            self.height,
+        )
+
+    def init_posterior(self):
         self.prior = vvv.random.MultivariateUniform(
             min=[0, 0],
             max=[self.width, self.height],
@@ -191,18 +220,35 @@ class Algorithm:
                 min=[0, 0],
                 max=[self.width, self.height],
             ),
-            burnin=burnin,
-            lag=lag,
+            burnin=self.burnin,
+            lag=self.lag,
         )
         self.history = []
-        logger.debug(
-            "Initialized %s with observation size (%s, %s)",
-            self.__class__.__name__,
-            self.width,
-            self.height,
-        )
+
+
 
     def run(self, n_rounds: int = 100, description: str = ""):
+
+        self.t = 0
+        for _ in range(n_rounds // self.crop_interval):
+            estimation = self._run(n_rounds=self.crop_interval, description=description, t=self.t)
+            self.observation = self._maybe_crop_region(estimation)
+            print(self.observation.shape)
+            self.height, self.width, *_ = self.observation.shape
+            self.init_posterior()
+
+            # init highlighted_base.png and highlighted_density.npy
+            # replace base_path img to self.observation
+            # remove highlighted_density.npy
+            base_path = _highlight_base_path(self.highlight_path)                
+            with Image.fromarray(self.observation) as base:
+                base = base.convert("RGBA")
+                base.save(base_path)
+                
+            if (self.output_dir / "highlighted.density.npy").exists():
+                (self.output_dir / "highlighted.density.npy").unlink()
+
+    def _run(self, n_rounds: int = 100, description: str = "", t=None):
         logger.info(
             "Starting run for %s rounds with estimation mode '%s'",
             n_rounds,
@@ -214,7 +260,7 @@ class Algorithm:
         )
         logger.debug("Initial posterior sample shape: %s", samples.shape)
         estimation = None
-        for self.t in range(1, n_rounds + 1):
+        for self.t in range(t, t + n_rounds + 1):
             logger.info("Round %s/%s", self.t, n_rounds)
             cut = self.acquire(posterior_samples=samples)
             logger.debug("Selected cut: %s", cut)
@@ -225,6 +271,12 @@ class Algorithm:
                 n_samples=self.n_posterior_samples,
                 init=samples.mean(axis=0),
             )
+            # # plot samples
+
+            # fig, ax = plt.subplots()
+            # ax.imshow(self.observation)
+            # ax.scatter(samples[:, 0], samples[:, 1], alpha=0.1)
+
             logger.debug("Posterior resampled; shape: %s", samples.shape)
             if self.estimation_mode == "mean":
                 estimation = samples.mean(axis=0)
@@ -234,7 +286,20 @@ class Algorithm:
                 estimation = samples[np.random.choice(max_prob_index)]
             else:
                 raise ValueError(f"Unknown estimation mode: {self.estimation_mode}")
-            logger.debug("Current estimation: %s", estimation)
+
+            # save estimations.npy
+            with open(self.output_dir / f"estimations_{self.t}.npy", "wb") as f:
+                np.save(f, estimation)
+
+            # logger.debug("Current estimation: %s", estimation)
+            # mean_sample = samples.mean(axis=0)
+            # prob = self.unnormalized_posterior(samples)
+            # max_prob_index = np.arange(len(prob))[prob == prob.max()]
+            # max_sample = samples[np.random.choice(max_prob_index)]
+            # ax.scatter(mean_sample[0], mean_sample[1], color="blue", label="Mean")
+            # ax.scatter(max_sample[0], max_sample[1], color="red", label="Max")
+            # fig.savefig(self.output_dir / f"samples_round.png")
+            # plt.close(fig)
         if estimation is not None:
             logger.info("Run completed with final estimation: %s", estimation)
         else:
@@ -285,9 +350,7 @@ class Algorithm:
 
     def update_posterior(self, query, feedback):
         self.history.append((query, feedback))
-        logger.debug(
-            "Posterior updated; history length now %s", len(self.history)
-        )
+        logger.debug("Posterior updated; history length now %s", len(self.history))
         if self.highlight_path.exists():
             highlight(query, feedback, self.highlight_path)
         else:
@@ -330,7 +393,56 @@ class Algorithm:
         logger.debug("Round %s artifacts written to %s", self.t, round_dir)
 
     def _density_path(self) -> Path:
-        return _highlight_density_path(self.highlight_path)
+        return _highlight_density_path(self.highlight_path)        
+
+    def _maybe_crop_region(self, estimation):
+        if not self.crop_interval:
+            return
+        if getattr(self, "t", None) is None:
+            return
+        if self.t % self.crop_interval != 0:
+            return
+        if estimation is None:
+            return
+        try:
+            cx, cy = float(estimation[0]), float(estimation[1])
+        except (TypeError, ValueError, IndexError):
+            logger.debug("Invalid estimation %s; skipping crop", estimation)
+            return
+        if not np.isfinite(cx) or not np.isfinite(cy):
+            logger.debug("Non-finite estimation (%s, %s); skipping crop", cx, cy)
+            return
+        crop_width = max(1, int(round(self.width / 2)))
+        crop_height = max(1, int(round(self.height / 2)))
+        half_w = crop_width / 2.0
+        half_h = crop_height / 2.0
+        left = int(round(cx - half_w))
+        top = int(round(cy - half_h))
+        left = min(max(0, left), max(0, self.width - crop_width))
+        top = min(max(0, top), max(0, self.height - crop_height))
+        right = left + crop_width
+        bottom = top + crop_height
+        if right <= left or bottom <= top:
+            logger.debug("Degenerate crop bounds (%s, %s, %s, %s); skipping", left, top, right, bottom)
+            return
+        crop = Image.fromarray(self.observation).crop((left, top, right, bottom))
+        
+        # upscale crop to original image size for better visibility
+        crop = crop.resize((self.width, self.height), Image.NEAREST)
+        
+        crop_path = self.crop_dir / f"crop_{self.t}.png"
+        crop.save(crop_path)
+        logger.debug(
+            "Saved crop for round %s to %s with bounds (%s, %s, %s, %s)",
+            self.t,
+            crop_path,
+            left,
+            top,
+            right,
+            bottom,
+        )
+        
+        return np.asarray(crop)
 
     def _load_density_map(self) -> Optional[np.ndarray]:
         density_path = self._density_path()
@@ -432,10 +544,7 @@ class Algorithm:
                 dtype=float,
             )
 
-        polygon = [
-            {"x": float(pt[0]), "y": float(pt[1])}
-            for pt in hull
-        ]
+        polygon = [{"x": float(pt[0]), "y": float(pt[1])} for pt in hull]
 
         bbox = {
             "left": float(xs_f.min()),
@@ -468,7 +577,7 @@ class Algorithm:
             len(polygon),
         )
         return region
-        
+
 
 class EquiVolumeBisection(Algorithm):
 
@@ -537,6 +646,7 @@ class VLMEVB(Algorithm):
         super().__init__(observation, **kwargs)
         self.model = model
         self.description = description
+        self.xy_mode = "y"
 
     def acquire(self, posterior_samples):
         cuts = np.array(
@@ -546,10 +656,12 @@ class VLMEVB(Algorithm):
                     y=0,
                     w=self.width,
                     h=self.height,
+                    mode=self.xy_mode,
                 )
                 for _ in range(5_000)
             )
         )
+        self.xy_mode = "x" if self.xy_mode == "y" else "y"
         logger.debug("Sampled %s candidate cuts", cuts.shape[0])
         likelihood = self.likelihood(posterior_samples, cuts, side=+1)
         likelihood = np.stack([likelihood, 1 - likelihood], axis=-1)
@@ -558,6 +670,25 @@ class VLMEVB(Algorithm):
         chosen_cut = cuts[np.random.choice(max_score_index)]
         logger.debug("Chosen cut for acquisition: %s", chosen_cut)
         return chosen_cut
+
+    # def feedback(self, query, description):
+    #     imgs = get_query(observation=self.observation, cut=query)
+    #     positive_img = Image.fromarray(imgs[0])
+    #     negative_img = Image.fromarray(imgs[1])
+    #     positive_img.save(self.positive_path)
+    #     negative_img.save(self.negative_path)
+    #     logger.info(
+    #         "Saved VLM query images to %s and %s",
+    #         self.positive_path,
+    #         self.negative_path,
+    #     )
+    #     # Use VLM to get feedback without writing temporary files for encoding
+    #     desc = description or self.description
+    #     if self.model is None:
+    #         raise ValueError("VLMEVB requires a VLM model for automated feedback")
+    #     feedback = self.model.get_feedback(positive_img, desc)
+    #     logger.info("VLM provided feedback: %s", feedback)
+    #     return feedback
 
     def feedback(self, query, description):
         imgs = get_query(observation=self.observation, cut=query)
@@ -574,10 +705,17 @@ class VLMEVB(Algorithm):
         desc = description or self.description
         if self.model is None:
             raise ValueError("VLMEVB requires a VLM model for automated feedback")
-        feedback = self.model.get_feedback(positive_img, desc)
+        # randomly select one of the two images to send to the VLM
+        selected = "negative" if np.random.rand() < 0.5 else "positive"
+        selected_img = positive_img if selected == "positive" else negative_img
+        feedback = self.model.get_feedback(selected_img, desc)
+        if selected == "positive":
+            feedback = +1 if feedback == 1 else -1
+        else:
+            feedback = -1 if feedback == 1 else +1
+
         logger.info("VLM provided feedback: %s", feedback)
         return feedback
-
 
     def likelihood(self, x, cut, side):
         x = np.asarray(x, dtype=float)

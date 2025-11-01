@@ -85,7 +85,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--discount",
         type=float,
-        default=0.0,
+        default=0.2,
         help="Discount applied in likelihood computation",
     )
     parser.add_argument(

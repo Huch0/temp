@@ -1,6 +1,7 @@
 # customs
 results/
 test_instances/
+data/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
