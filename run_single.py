@@ -52,6 +52,12 @@ def parse_args() -> argparse.Namespace:
         help="Number of acquisition rounds to execute",
     )
     parser.add_argument(
+        "--highlight-interval",
+        type=int,
+        default=5,
+        help="Interval for highlighting regions in the image",
+    )
+    parser.add_argument(
         "--n-posterior-samples",
         dest="n_posterior_samples",
         type=int,
@@ -100,6 +106,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--seed",
         type=int,
+        default=42,
         help="Seed for the NumPy random number generator",
     )
     parser.add_argument(
@@ -290,6 +297,7 @@ def main() -> int:
         burnin=args.burnin,
         lag=args.lag,
         output_dir=run_dir,
+        highlight_interval=args.highlight_interval,
     )
     algorithm.highlight_path = highlight_path
 

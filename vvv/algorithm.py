@@ -1,6 +1,8 @@
 import abc
 import logging
+import shutil
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import vvv.random
@@ -35,6 +37,7 @@ def highlight(cut, side, highlighted_path):
     base_path = highlighted_path.with_name(
         f"{highlighted_path.stem}_base{highlighted_path.suffix}"
     )
+    density_path = highlighted_path.with_suffix(".density.npy")
     logger.debug(
         "Updating highlight overlay at %s for side %s", highlighted_path, side
     )
@@ -44,7 +47,18 @@ def highlight(cut, side, highlighted_path):
     if not base_path.exists():
         base.save(base_path)
     h, w, *_ = base_array.shape
-    density = np.zeros((h, w), dtype=np.float32)
+    if density_path.exists():
+        density = np.load(density_path)
+        if density.shape != (h, w):
+            logger.warning(
+                "Stored density map shape %s mismatches base size (%s, %s); resetting",
+                density.shape,
+                h,
+                w,
+            )
+            density = np.zeros((h, w), dtype=np.float32)
+    else:
+        density = np.zeros((h, w), dtype=np.float32)
     xx, yy = np.meshgrid(np.arange(w), np.arange(h))
     index = np.column_stack([xx.flatten(), yy.flatten()])
     dot = np.dot(index.astype(float) - cut[np.newaxis, ...], cut)
@@ -76,17 +90,16 @@ def highlight(cut, side, highlighted_path):
         dtype=np.float32,
     )
     scaled = np.clip(np.power(scaled, 0.5), 0.0, 1.0)
-    scaled_flat = scaled.reshape(-1)
     for channel in range(3):
-        channel_values = np.interp(
-            scaled_flat, stops, colors[:, channel]
-        ).reshape(h, w)
-        heat_overlay[..., channel] = channel_values.astype(np.uint8)
+        heat_overlay[..., channel] = np.interp(
+            scaled, stops, colors[:, channel]
+        ).astype(np.uint8)
     heat_overlay[..., 3] = (scaled * 200).astype(np.uint8)
     combined = Image.alpha_composite(
         Image.fromarray(base_array), Image.fromarray(heat_overlay)
     )
     combined.save(highlighted_path)
+    np.save(density_path, density)
     logger.debug(
         "Highlight image saved to %s (mass=%s)", highlighted_path, total
     )
@@ -110,6 +123,7 @@ class Algorithm:
         burnin: int = 10_000,
         lag: int = 10,
         output_dir=None,
+        highlight_interval: Optional[int] = None,
     ):
         self.observation = observation
         self.height, self.width, *_ = observation.shape
@@ -119,7 +133,12 @@ class Algorithm:
         self.output_dir = Path(output_dir) if output_dir else Path.cwd()
         if output_dir:
             self.output_dir.mkdir(parents=True, exist_ok=True)
+        if highlight_interval is not None and highlight_interval <= 0:
+            raise ValueError("highlight_interval must be positive when provided")
+        self.highlight_interval = highlight_interval
         self.highlight_path = self.output_dir / "highlighted.png"
+        self.positive_path = self.output_dir / "+1.png"
+        self.negative_path = self.output_dir / "-1.png"
         self.prior = vvv.random.MultivariateUniform(
             min=[0, 0],
             max=[self.width, self.height],
@@ -235,6 +254,39 @@ class Algorithm:
                 "Highlight path %s does not exist; skipping overlay update",
                 self.highlight_path,
             )
+        self._snapshot_round_artifacts()
+
+    def _snapshot_round_artifacts(self):
+        if not self.highlight_interval:
+            return
+        if getattr(self, "t", None) is None:
+            return
+        interval = self.highlight_interval
+        if interval is None:
+            return
+        if self.t % interval != 0:
+            return
+        round_dir = self.output_dir / f"{self.t}"
+        round_dir.mkdir(parents=True, exist_ok=True)
+        highlight_target = round_dir / "highlighted.png"
+        if self.highlight_path.exists():
+            shutil.copy2(self.highlight_path, highlight_target)
+        else:
+            logger.debug(
+                "No highlight image at %s for round %s; skipping copy",
+                self.highlight_path,
+                self.t,
+            )
+        positive_target = round_dir / "+1.png"
+        if self.positive_path.exists():
+            shutil.copy2(self.positive_path, positive_target)
+        else:
+            logger.debug(
+                "No positive query image at %s for round %s; skipping copy",
+                self.positive_path,
+                self.t,
+            )
+        logger.debug("Round %s artifacts written to %s", self.t, round_dir)
 
 
 class EquiVolumeBisection(Algorithm):
@@ -266,7 +318,7 @@ class EquiVolumeBisection(Algorithm):
         negative_path = self.output_dir / "-1.png"
         Image.fromarray(imgs[0]).save(positive_path)
         Image.fromarray(imgs[1]).save(negative_path)
-        logger.info("Saved feedback query images to %s and %s", positive_path, negative_path)
+        logger.info("Saved feedback query image to %s", positive_path, negative_path)
         return int(input("Which side?"))
 
     def likelihood(self, x, cut, side):
