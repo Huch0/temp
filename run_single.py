@@ -14,7 +14,7 @@ import sys
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from vvv.algorithm import VLMEVB
 from vvv.vlm.qwen import QwenVLM
@@ -229,6 +229,41 @@ def persist_inputs(
     return highlight_path
 
 
+def visualize_mode_region(
+    image: Image.Image,
+    region: Dict[str, Any],
+    destination: Path,
+) -> Path:
+    base = image.convert("RGBA").copy()
+    draw = ImageDraw.Draw(base, "RGBA")
+    outline_color = (255, 0, 0, 255)
+    polygon = region.get("polygon")
+    if polygon:
+        coords = [(float(pt["x"]), float(pt["y"])) for pt in polygon]
+        if len(coords) >= 2 and coords[0] != coords[-1]:
+            coords = coords + [coords[0]]
+        draw.line(coords, fill=outline_color, width=3)
+    else:
+        bbox = region.get("bbox")
+        if not bbox:
+            raise ValueError("Region must provide polygon or bbox coordinates")
+        coords = [
+            (float(bbox["left"]), float(bbox["top"])),
+            (float(bbox["right"]), float(bbox["top"])),
+            (float(bbox["right"]), float(bbox["bottom"])),
+            (float(bbox["left"]), float(bbox["bottom"])),
+            (float(bbox["left"]), float(bbox["top"])),
+        ]
+        draw.line(coords, fill=outline_color, width=3)
+    center = region.get("center")
+    if center:
+        cx = int(round(center.get("x", 0.0)))
+        cy = int(round(center.get("y", 0.0)))
+    draw.ellipse([(cx - 2, cy - 2), (cx + 2, cy + 2)], outline=outline_color, fill=outline_color)
+    base.save(destination)
+    return destination
+
+
 def build_metadata(
     args: argparse.Namespace, estimation: Any, model: QwenVLM, run_dir: Path
 ) -> Dict[str, Any]:
@@ -301,28 +336,76 @@ def main() -> int:
     )
     algorithm.highlight_path = highlight_path
 
+    estimation: Optional[np.ndarray] = None
+    interrupted = False
+    run_failed = False
+    region_info: Optional[Dict[str, Any]] = None
+    mode_region_image_path: Optional[Path] = None
+    mode_region_target = run_dir / "mode_region.png"
+
     try:
         estimation = algorithm.run(
             n_rounds=args.rounds,
             description=args.description,
         )
+    except KeyboardInterrupt:
+        interrupted = True
+        LOGGER.warning("VLMEVB execution interrupted by user")
     except Exception:
+        run_failed = True
         LOGGER.exception("VLMEVB execution failed")
-        return 1
+    finally:
+        try:
+            region_info = algorithm.get_mode_region()
+        except Exception:
+            LOGGER.exception("Failed to compute mode region")
+            region_info = None
+        if region_info:
+            try:
+                mode_region_image_path = visualize_mode_region(
+                    rgba_image,
+                    region_info,
+                    mode_region_target,
+                )
+                LOGGER.info(
+                    "Mode region visualization saved to %s",
+                    mode_region_image_path,
+                )
+            except Exception:
+                LOGGER.exception("Failed to render mode region visualization")
+                mode_region_image_path = None
 
-    if estimation is not None:
-        LOGGER.info("Final estimation (x, y): %s", estimation)
+    if run_failed:
+        LOGGER.error("Execution aborted before completion")
+    elif interrupted:
+        LOGGER.warning("Run interrupted before completion")
     else:
-        LOGGER.warning("Run completed without a final estimation")
+        if estimation is not None:
+            LOGGER.info("Final estimation (x, y): %s", estimation)
+        else:
+            LOGGER.warning("Run completed without a final estimation")
 
     metadata = build_metadata(args, estimation, model, run_dir)
     metadata["highlight_path"] = str(highlight_path)
     if args.log_range:
         metadata["log_range"] = args.log_range
+    metadata["status"] = (
+        "failed" if run_failed else "interrupted" if interrupted else "completed"
+    )
+    metadata["interrupted"] = interrupted
+    metadata["rounds_completed"] = int(getattr(algorithm, "t", 0))
+    if region_info:
+        metadata["mode_region"] = region_info
+    if mode_region_image_path:
+        metadata["mode_region_image"] = str(mode_region_image_path)
     summary_path = run_dir / "summary.json"
     summary_path.write_text(json.dumps(metadata, indent=2))
     LOGGER.info("Summary written to %s", summary_path)
 
+    if run_failed:
+        return 1
+    if interrupted:
+        return 130
     return 0
 
 

@@ -2,7 +2,7 @@ import abc
 import logging
 import shutil
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import numpy as np
 import vvv.random
@@ -32,12 +32,51 @@ def get_query(observation, cut):
     return observation_p, observation_n
 
 
-def highlight(cut, side, highlighted_path):
-    highlighted_path = Path(highlighted_path)
-    base_path = highlighted_path.with_name(
+def _highlight_base_path(highlighted_path: Path) -> Path:
+    return highlighted_path.with_name(
         f"{highlighted_path.stem}_base{highlighted_path.suffix}"
     )
-    density_path = highlighted_path.with_suffix(".density.npy")
+
+
+def _highlight_density_path(highlighted_path: Path) -> Path:
+    return highlighted_path.with_suffix(".density.npy")
+
+
+def _convex_hull(points: np.ndarray) -> np.ndarray:
+    pts = np.asarray(points, dtype=float)
+    if pts.size == 0:
+        return pts.reshape(0, 2)
+    pts = np.unique(pts, axis=0)
+    if len(pts) <= 1:
+        return pts
+    order = np.lexsort((pts[:, 1], pts[:, 0]))
+    pts = pts[order]
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+
+    upper = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+
+    hull = lower[:-1] + upper[:-1]
+    if not hull:
+        hull = lower or upper
+    return np.asarray(hull, dtype=float)
+
+
+def highlight(cut, side, highlighted_path):
+    highlighted_path = Path(highlighted_path)
+    base_path = _highlight_base_path(highlighted_path)
+    density_path = _highlight_density_path(highlighted_path)
     logger.debug(
         "Updating highlight overlay at %s for side %s", highlighted_path, side
     )
@@ -48,7 +87,7 @@ def highlight(cut, side, highlighted_path):
         base.save(base_path)
     h, w, *_ = base_array.shape
     if density_path.exists():
-        density = np.load(density_path)
+        density = np.load(density_path, allow_pickle=False)
         if density.shape != (h, w):
             logger.warning(
                 "Stored density map shape %s mismatches base size (%s, %s); resetting",
@@ -90,10 +129,12 @@ def highlight(cut, side, highlighted_path):
         dtype=np.float32,
     )
     scaled = np.clip(np.power(scaled, 0.5), 0.0, 1.0)
+    scaled_flat = scaled.reshape(-1)
     for channel in range(3):
-        heat_overlay[..., channel] = np.interp(
-            scaled, stops, colors[:, channel]
-        ).astype(np.uint8)
+        channel_values = np.interp(
+            scaled_flat, stops, colors[:, channel]
+        ).reshape(h, w)
+        heat_overlay[..., channel] = channel_values.astype(np.uint8)
     heat_overlay[..., 3] = (scaled * 200).astype(np.uint8)
     combined = Image.alpha_composite(
         Image.fromarray(base_array), Image.fromarray(heat_overlay)
@@ -288,6 +329,146 @@ class Algorithm:
             )
         logger.debug("Round %s artifacts written to %s", self.t, round_dir)
 
+    def _density_path(self) -> Path:
+        return _highlight_density_path(self.highlight_path)
+
+    def _load_density_map(self) -> Optional[np.ndarray]:
+        density_path = self._density_path()
+        if not density_path.exists():
+            logger.debug("Density map not found at %s", density_path)
+            return None
+        try:
+            density = np.load(density_path, allow_pickle=False)
+        except Exception:  # pragma: no cover - defensive path
+            logger.exception("Failed to load density map from %s", density_path)
+            return None
+        if density.ndim != 2:
+            logger.warning(
+                "Density map at %s has unexpected shape %s; ignoring",
+                density_path,
+                density.shape,
+            )
+            return None
+        return np.asarray(density, dtype=np.float64)
+
+    def get_mode_region(self) -> Optional[Dict[str, Any]]:
+        """Return the connected component around the maximum posterior mode.
+
+        The returned polygon corresponds to the set of pixels that share the
+        maximum probability density and are 4-connected to the global mode.
+        """
+
+        density = self._load_density_map()
+        if density is None:
+            return None
+        total = float(density.sum())
+        if not np.isfinite(total) or total <= 0.0:
+            logger.debug("Density map total mass non-positive; returning None")
+            return None
+        prob = density / total
+        flat = prob.reshape(-1)
+        if flat.size == 0:
+            return None
+
+        peak_idx = int(np.argmax(flat))
+        peak_y, peak_x = np.unravel_index(peak_idx, prob.shape)
+        peak_value = float(prob[peak_y, peak_x])
+        tolerance = max(1e-9, peak_value * 1e-6)
+        plateau_mask = np.isclose(prob, peak_value, rtol=1e-6, atol=tolerance)
+
+        h, w = prob.shape
+        component_mask = np.zeros_like(plateau_mask, dtype=bool)
+        stack = [(peak_y, peak_x)]
+        while stack:
+            y, x = stack.pop()
+            if component_mask[y, x] or not plateau_mask[y, x]:
+                continue
+            component_mask[y, x] = True
+            if y > 0:
+                stack.append((y - 1, x))
+            if y + 1 < h:
+                stack.append((y + 1, x))
+            if x > 0:
+                stack.append((y, x - 1))
+            if x + 1 < w:
+                stack.append((y, x + 1))
+
+        ys, xs = np.nonzero(component_mask)
+        if xs.size == 0:
+            return None
+
+        weights = prob[component_mask]
+        mass_selected = float(weights.sum())
+        xs_f = xs.astype(np.float64)
+        ys_f = ys.astype(np.float64)
+        center_x = float(np.average(xs_f + 0.5, weights=weights))
+        center_y = float(np.average(ys_f + 0.5, weights=weights))
+
+        corners = []
+        for y, x in zip(ys_f, xs_f):
+            x0, y0 = x, y
+            corners.extend(
+                [
+                    (x0, y0),
+                    (x0 + 1.0, y0),
+                    (x0 + 1.0, y0 + 1.0),
+                    (x0, y0 + 1.0),
+                ]
+            )
+        corners = np.asarray(corners, dtype=float)
+        hull = _convex_hull(corners)
+        if hull.shape[0] < 3:
+            x0 = xs_f.min()
+            x1 = xs_f.max() + 1.0
+            y0 = ys_f.min()
+            y1 = ys_f.max() + 1.0
+            hull = np.array(
+                [
+                    [x0, y0],
+                    [x1, y0],
+                    [x1, y1],
+                    [x0, y1],
+                ],
+                dtype=float,
+            )
+
+        polygon = [
+            {"x": float(pt[0]), "y": float(pt[1])}
+            for pt in hull
+        ]
+
+        bbox = {
+            "left": float(xs_f.min()),
+            "right": float(xs_f.max() + 1.0),
+            "top": float(ys_f.min()),
+            "bottom": float(ys_f.max() + 1.0),
+        }
+
+        region = {
+            "mass": mass_selected,
+            "threshold": peak_value,
+            "peak": {
+                "x": int(peak_x),
+                "y": int(peak_y),
+                "probability": peak_value,
+            },
+            "center": {"x": center_x, "y": center_y},
+            "polygon": polygon,
+            "bbox": bbox,
+            "image_size": {
+                "width": int(prob.shape[1]),
+                "height": int(prob.shape[0]),
+            },
+            "selected_pixel_count": int(weights.size),
+            "probability_map_path": str(self._density_path()),
+        }
+        logger.debug(
+            "Mode region mass %.4f with %s vertices",
+            region["mass"],
+            len(polygon),
+        )
+        return region
+        
 
 class EquiVolumeBisection(Algorithm):
 
@@ -314,11 +495,13 @@ class EquiVolumeBisection(Algorithm):
 
     def feedback(self, query, description=""):
         imgs = get_query(observation=self.observation, cut=query)
-        positive_path = self.output_dir / "+1.png"
-        negative_path = self.output_dir / "-1.png"
-        Image.fromarray(imgs[0]).save(positive_path)
-        Image.fromarray(imgs[1]).save(negative_path)
-        logger.info("Saved feedback query image to %s", positive_path, negative_path)
+        Image.fromarray(imgs[0]).save(self.positive_path)
+        Image.fromarray(imgs[1]).save(self.negative_path)
+        logger.info(
+            "Saved feedback query images to %s and %s",
+            self.positive_path,
+            self.negative_path,
+        )
         return int(input("Which side?"))
 
     def likelihood(self, x, cut, side):
@@ -380,12 +563,12 @@ class VLMEVB(Algorithm):
         imgs = get_query(observation=self.observation, cut=query)
         positive_img = Image.fromarray(imgs[0])
         negative_img = Image.fromarray(imgs[1])
-        positive_path = self.output_dir / "+1.png"
-        negative_path = self.output_dir / "-1.png"
-        positive_img.save(positive_path)
-        negative_img.save(negative_path)
+        positive_img.save(self.positive_path)
+        negative_img.save(self.negative_path)
         logger.info(
-            "Saved VLM query images to %s and %s", positive_path, negative_path
+            "Saved VLM query images to %s and %s",
+            self.positive_path,
+            self.negative_path,
         )
         # Use VLM to get feedback without writing temporary files for encoding
         desc = description or self.description
