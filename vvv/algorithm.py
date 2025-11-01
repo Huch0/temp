@@ -32,13 +32,19 @@ def get_query(observation, cut):
 
 def highlight(cut, side, highlighted_path):
     highlighted_path = Path(highlighted_path)
+    base_path = highlighted_path.with_name(
+        f"{highlighted_path.stem}_base{highlighted_path.suffix}"
+    )
     logger.debug(
         "Updating highlight overlay at %s for side %s", highlighted_path, side
     )
-    observation = Image.open(highlighted_path)
-    observation = observation.convert("RGBA")
-    observation = np.array(observation)
-    h, w, *_ = observation.shape
+    with Image.open(base_path if base_path.exists() else highlighted_path) as base:
+        base = base.convert("RGBA")
+        base_array = np.array(base)
+    if not base_path.exists():
+        base.save(base_path)
+    h, w, *_ = base_array.shape
+    density = np.zeros((h, w), dtype=np.float32)
     xx, yy = np.meshgrid(np.arange(w), np.arange(h))
     index = np.column_stack([xx.flatten(), yy.flatten()])
     dot = np.dot(index.astype(float) - cut[np.newaxis, ...], cut)
@@ -46,14 +52,44 @@ def highlight(cut, side, highlighted_path):
         at = index[dot >= 0]
     else:
         at = index[dot < 0]
-    overlay = np.zeros_like(observation)
-    overlay[at[:, 1], at[:, 0]] = [255, 255, 255, 20]
-
+    if at.size:
+        density[at[:, 1], at[:, 0]] += 1.0
+    total = float(density.sum())
+    if total > 0:
+        prob = density / total
+    else:
+        prob = density
+    peak = float(prob.max())
+    if peak > 0:
+        scaled = prob / peak
+    else:
+        scaled = prob
+    heat_overlay = np.zeros((h, w, 4), dtype=np.uint8)
+    # Simple blue-yellow-red gradient for visualizing probability mass.
+    stops = np.array([0.0, 0.5, 1.0], dtype=np.float32)
+    colors = np.array(
+        [
+            [0, 0, 130],
+            [255, 255, 0],
+            [255, 0, 0],
+        ],
+        dtype=np.float32,
+    )
+    scaled = np.clip(np.power(scaled, 0.5), 0.0, 1.0)
+    scaled_flat = scaled.reshape(-1)
+    for channel in range(3):
+        channel_values = np.interp(
+            scaled_flat, stops, colors[:, channel]
+        ).reshape(h, w)
+        heat_overlay[..., channel] = channel_values.astype(np.uint8)
+    heat_overlay[..., 3] = (scaled * 200).astype(np.uint8)
     combined = Image.alpha_composite(
-        Image.fromarray(observation), Image.fromarray(overlay)
+        Image.fromarray(base_array), Image.fromarray(heat_overlay)
     )
     combined.save(highlighted_path)
-    logger.debug("Highlight image saved to %s", highlighted_path)
+    logger.debug(
+        "Highlight image saved to %s (mass=%s)", highlighted_path, total
+    )
 
 
 class Query(BaseModel): ...
